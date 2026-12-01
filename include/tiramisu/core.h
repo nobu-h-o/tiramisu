@@ -1294,7 +1294,29 @@ public:
       * After the call the user is free to change & optimize the schedules.
       */
     void perform_full_dependency_analysis();
-  
+
+    /**
+      * Expand the temporary buffer written by \p anchor along the loop at level
+      * \p level that encloses \p anchor: every computation writing that buffer,
+      * and every read of it, gets the loop iterator as a new outermost buffer
+      * index, so that each iteration of the loop works on its own copy of the
+      * buffer. A buffer whose accesses all go to one element (a scalar) becomes
+      * a 1D array. This removes the dependences that only exist because the
+      * iterations of the loop reuse the same memory (e.g. a scalar
+      * accumulator), which can make the loop parallel.
+      *
+      * The expansion is applied only if it keeps the program's semantics:
+      * the buffer is a_temporary, all the computations that write or read it
+      * are inside the loop, every read gets its value from a write in the same
+      * iteration of the loop, and no read uses a value from before the
+      * function. Otherwise nothing is changed and false is returned.
+      *
+      * Must be called after \p perform_full_dependency_analysis() and before
+      * any transformation of the loops that the buffer's users share; the
+      * dependences are recomputed afterwards.
+      */
+    bool expand_buffer_along_loop(tiramisu::computation *anchor, int level);
+
     /**
      *  Uses the dependency analysis to check if the current schedules of all computations are legal
      *  must be invoked after the correct call to \p perform_full_dependency_analysis()

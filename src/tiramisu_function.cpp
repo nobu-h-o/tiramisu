@@ -1,3 +1,5 @@
+#include <stdexcept>
+#include <algorithm>
 #include <isl/ctx.h>
 #include <isl/aff.h>
 #include <isl/set.h>
@@ -241,6 +243,15 @@ void tiramisu::function::calculate_dep_flow()
     
     for(auto& comput : this->get_computations())
     {
+        write_access = isl_union_map_union(write_access,isl_union_map_from_map(isl_map_copy(comput->get_access_relation())));
+
+        // Only scheduled computations execute (the schedule is restricted to
+        // their iteration domains below). Unscheduled ones (inputs, read
+        // proxies) are not aligned when they have more dimensions than the
+        // deepest loop, so their schedule cannot be mapped to time stamps.
+        if (!comput->should_schedule_this_computation())
+            continue;
+
         identity = "{"+comput->get_name() +ready_time_str + "}";
 
         isl_identity = isl_map_read_from_str(this->get_isl_ctx(),identity.c_str());
@@ -251,9 +262,6 @@ void tiramisu::function::calculate_dep_flow()
         DEBUG(10, tiramisu::str_dump(" - > compuatation's schedule to time stamp op result is : "+std::string(isl_map_to_str(corrected))));
         
         isl_schedule = isl_union_map_union(isl_schedule , isl_union_map_from_map(corrected));
-
-        write_access = isl_union_map_union(write_access,isl_union_map_from_map(isl_map_copy(comput->get_access_relation())));
-        
     } 
 
     isl_union_set * iteration_domains = this->get_iteration_domain();
@@ -5492,6 +5500,378 @@ std::tuple<int,int,int,int,int,int,int,int,int> tiramisu::function::extract_3d_s
     return std::make_tuple(v1[0],v2[0],v3[0],
                            v1[1],v2[1],v3[1],
                            v1[2],v2[2],v3[2]);
+}
+
+
+// ---------------------------------------------------------------------------
+// Array expansion along a loop (function::expand_buffer_along_loop)
+// ---------------------------------------------------------------------------
+
+// Schedules have the layout [dup, s0, L0, s1, L1, ..., sn]: loop level l is
+// output dimension 2l+2 and its static (ordering) dimension is 2l+1.
+static int expansion_loop_dim(int level) { return 2 * level + 2; }
+
+// Name of the buffer a computation writes to, or "" if it has no access.
+static std::string expansion_written_buffer(isl_map *access)
+{
+    if (access == NULL || isl_map_is_empty(access) == isl_bool_true)
+        return "";
+    const char *name = isl_map_get_tuple_name(access, isl_dim_out);
+    return name ? name : "";
+}
+
+// True if `a` and `b` are inside the same loop at `level`: the static
+// dimensions of their (aligned) schedules agree on every level up to it.
+static bool expansion_share_loop(tiramisu::computation *a, tiramisu::computation *b, int level)
+{
+    int n = (std::min(isl_map_dim(a->get_schedule(), isl_dim_out),
+                      isl_map_dim(b->get_schedule(), isl_dim_out)) - 2) / 2;
+    if (level >= n)
+        return false;
+    for (int l = 0; l <= level; l++)
+    {
+        int d = expansion_loop_dim(l) - 1;
+        isl_val *va = isl_map_plain_get_val_if_fixed(a->get_schedule(), isl_dim_out, d);
+        isl_val *vb = isl_map_plain_get_val_if_fixed(b->get_schedule(), isl_dim_out, d);
+        bool same = va && vb && !isl_val_is_nan(va) && !isl_val_is_nan(vb) &&
+                    isl_val_eq(va, vb) == isl_bool_true;
+        isl_val_free(va);
+        isl_val_free(vb);
+        if (!same)
+            return false;
+    }
+    return true;
+}
+
+// True if loop level `level` of `comp` iterates over dimension `level` of its
+// iteration domain, i.e. no transformation has moved that loop.
+static bool expansion_loop_is_domain_dim(tiramisu::computation *comp, int level)
+{
+    int n_dom = isl_set_dim(comp->get_iteration_domain(), isl_dim_set);
+    if (level >= n_dom)
+        return false;
+    isl_map *sched = isl_map_intersect_domain(isl_map_copy(comp->get_schedule()),
+                                              isl_set_copy(comp->get_iteration_domain()));
+    int n_out = isl_map_dim(sched, isl_dim_out);
+    int d = expansion_loop_dim(level);
+    sched = isl_map_project_out(sched, isl_dim_out, d + 1, n_out - d - 1);
+    sched = isl_map_project_out(sched, isl_dim_out, 0, d);
+    sched = isl_map_reset_tuple_id(sched, isl_dim_out);
+
+    isl_map *dim = isl_map_universe(isl_map_get_space(sched));
+    isl_constraint *cst = isl_constraint_alloc_equality(
+        isl_local_space_from_space(isl_map_get_space(dim)));
+    cst = isl_constraint_set_coefficient_si(cst, isl_dim_out, 0, 1);
+    cst = isl_constraint_set_coefficient_si(cst, isl_dim_in, level, -1);
+    dim = isl_map_add_constraint(dim, cst);
+    dim = isl_map_intersect_domain(dim, isl_set_copy(comp->get_iteration_domain()));
+
+    bool same = isl_map_is_equal(sched, dim) == isl_bool_true;
+    isl_map_free(sched);
+    isl_map_free(dim);
+    return same;
+}
+
+// Collect into `names` the computations accessed by `e`.
+static void expansion_accessed_names(const tiramisu::expr &e, std::unordered_set<std::string> &names)
+{
+    if (e.get_expr_type() == tiramisu::e_op && e.get_op_type() == tiramisu::o_access)
+        names.insert(e.get_name());
+    e.apply_to_operands([&names](const tiramisu::expr &operand) {
+        expansion_accessed_names(operand, names);
+        return operand;
+    });
+}
+
+// Rewrite every access N(args) of `e` with N in `proxy_of` into
+// proxy_of[N](args, index).
+static tiramisu::expr expansion_redirect(const tiramisu::expr &e,
+                                         const std::unordered_map<std::string, std::string> &proxy_of,
+                                         const tiramisu::expr &index)
+{
+    tiramisu::expr res = e.apply_to_operands([&](const tiramisu::expr &operand) {
+        return expansion_redirect(operand, proxy_of, index);
+    });
+    if (res.get_expr_type() == tiramisu::e_op && res.get_op_type() == tiramisu::o_access)
+    {
+        auto it = proxy_of.find(res.get_name());
+        if (it != proxy_of.end())
+        {
+            std::vector<tiramisu::expr> access = res.get_access();
+            access.push_back(index);
+            res = res.substitute_access(it->first, it->second);
+            res.set_access(access);
+        }
+    }
+    return res;
+}
+
+// `access` maps some space to the buffer being expanded. Map it to the
+// expanded buffer `new_name` instead, whose new outermost dimension holds
+// input dimension `in_dim` minus `lb`. If `scalar`, the old buffer dimensions
+// are dropped (every access went to the same element).
+static isl_map *expansion_expand_access(isl_map *access, int in_dim, long lb, bool scalar,
+                                        const std::string &new_name)
+{
+    if (scalar)
+        access = isl_map_project_out(access, isl_dim_out, 0, isl_map_dim(access, isl_dim_out));
+    access = isl_map_insert_dims(access, isl_dim_out, 0, 1);
+    isl_constraint *cst = isl_constraint_alloc_equality(
+        isl_local_space_from_space(isl_map_get_space(access)));
+    cst = isl_constraint_set_coefficient_si(cst, isl_dim_out, 0, 1);
+    cst = isl_constraint_set_coefficient_si(cst, isl_dim_in, in_dim, -1);
+    cst = isl_constraint_set_constant_si(cst, lb);
+    access = isl_map_add_constraint(access, cst);
+    return isl_map_set_tuple_name(access, isl_dim_out, new_name.c_str());
+}
+
+struct expansion_live_in_query
+{
+    const std::unordered_set<std::string> *readers;
+    std::string buffer;
+    bool found;
+};
+
+static isl_stat expansion_find_live_in(isl_map *map, void *user)
+{
+    auto *q = static_cast<expansion_live_in_query *>(user);
+    const char *dom = isl_map_get_tuple_name(map, isl_dim_in);
+    const char *ran = isl_map_get_tuple_name(map, isl_dim_out);
+    if (dom && ran && q->buffer == ran && q->readers->count(dom) &&
+        isl_map_is_empty(map) == isl_bool_false)
+        q->found = true;
+    isl_map_free(map);
+    return isl_stat_ok;
+}
+
+struct expansion_level_query
+{
+    int level;
+    bool all_same;
+};
+
+// Whether every pair of iterations in `map` agrees on dimension `level`.
+static isl_stat expansion_same_level(isl_map *map, void *user)
+{
+    auto *q = static_cast<expansion_level_query *>(user);
+    if (q->level >= isl_map_dim(map, isl_dim_in) || q->level >= isl_map_dim(map, isl_dim_out))
+        q->all_same = false;
+    else
+    {
+        isl_map *same = isl_map_universe(isl_map_get_space(map));
+        isl_constraint *cst = isl_constraint_alloc_equality(
+            isl_local_space_from_space(isl_map_get_space(same)));
+        cst = isl_constraint_set_coefficient_si(cst, isl_dim_in, q->level, 1);
+        cst = isl_constraint_set_coefficient_si(cst, isl_dim_out, q->level, -1);
+        same = isl_map_add_constraint(same, cst);
+        if (isl_map_is_subset(map, same) != isl_bool_true)
+            q->all_same = false;
+        isl_map_free(same);
+    }
+    isl_map_free(map);
+    return isl_stat_ok;
+}
+
+bool tiramisu::function::expand_buffer_along_loop(tiramisu::computation *anchor, int level)
+{
+    DEBUG_FCT_NAME(3);
+    DEBUG_INDENT(4);
+
+    std::string buffer_name = expansion_written_buffer(anchor->get_access_relation());
+    if (buffer_name.empty())
+        throw std::invalid_argument("Expansion: " + anchor->get_name() + " writes no buffer.");
+    auto buf_it = this->get_buffers().find(buffer_name);
+    if (buf_it == this->get_buffers().end())
+        throw std::invalid_argument("Expansion: unknown buffer " + buffer_name + ".");
+    tiramisu::buffer *old_buffer = buf_it->second;
+
+    auto refuse = [&](const std::string &why) {
+        DEBUG(3, tiramisu::str_dump("Cannot expand " + buffer_name + ": " + why));
+        DEBUG_INDENT(-4);
+        return false;
+    };
+    if (old_buffer->get_argument_type() != tiramisu::a_temporary)
+        return refuse("not a temporary buffer");
+
+    // The computations stored in the buffer (its writers, and the inputs that
+    // name it), and the scheduled computations that read it.
+    std::vector<tiramisu::computation *> aliases, writers, readers;
+    std::unordered_set<std::string> alias_names, reader_names;
+    for (auto comp : this->get_computations())
+    {
+        if (expansion_written_buffer(comp->get_access_relation()) != buffer_name)
+            continue;
+        if (alias_names.insert(comp->get_name()).second)
+            aliases.push_back(comp);
+        if (comp->should_schedule_this_computation())
+            writers.push_back(comp);
+    }
+    for (auto comp : this->get_computations())
+    {
+        if (!comp->should_schedule_this_computation())
+            continue;
+        std::unordered_set<std::string> accessed;
+        expansion_accessed_names(comp->get_expr(), accessed);
+        for (auto &name : accessed)
+            if (alias_names.count(name))
+            {
+                if (reader_names.insert(comp->get_name()).second)
+                    readers.push_back(comp);
+                break;
+            }
+    }
+
+    // Every writer and reader is inside the loop, which is still the original
+    // loop over domain dimension `level`.
+    std::vector<tiramisu::computation *> users = writers;
+    for (auto comp : readers)
+        if (std::find(users.begin(), users.end(), comp) == users.end())
+            users.push_back(comp);
+    for (auto comp : users)
+    {
+        if (!expansion_share_loop(anchor, comp, level))
+            return refuse(comp->get_name() + " is not inside the expanded loop");
+        if (!expansion_loop_is_domain_dim(comp, level))
+            throw std::invalid_argument("Expansion must be applied before transforming the loops of " +
+                  comp->get_name() + ".");
+    }
+
+    // Each read gets its value from a write in the same iteration of the loop
+    // (then that write stays its last write once the buffer is expanded), and
+    // no read uses a value from before the function.
+    for (auto w : writers)
+        for (auto r : readers)
+        {
+            isl_space *space = isl_space_map_from_domain_and_range(
+                isl_set_get_space(w->get_iteration_domain()),
+                isl_set_get_space(r->get_iteration_domain()));
+            isl_map *dep = isl_union_map_extract_map(this->dep_read_after_write, isl_space_copy(space));
+            isl_map *same_iteration = isl_map_universe(space);
+            isl_constraint *cst = isl_constraint_alloc_equality(
+                isl_local_space_from_space(isl_map_get_space(same_iteration)));
+            cst = isl_constraint_set_coefficient_si(cst, isl_dim_in, level, 1);
+            cst = isl_constraint_set_coefficient_si(cst, isl_dim_out, level, -1);
+            same_iteration = isl_map_add_constraint(same_iteration, cst);
+            bool ok = isl_map_is_subset(dep, same_iteration) == isl_bool_true;
+            isl_map_free(dep);
+            isl_map_free(same_iteration);
+            if (!ok)
+                return refuse(r->get_name() + " reads a value written by " + w->get_name() +
+                              " in another iteration of the loop");
+        }
+    expansion_live_in_query query = {&reader_names, buffer_name, false};
+    isl_union_map_foreach_map(this->live_in_access, expansion_find_live_in, &query);
+    if (query.found)
+        return refuse("a read uses a value from before the function");
+
+    // Nothing to do if iterations of the loop already write distinct elements
+    // (e.g. the buffer was already expanded along this loop).
+    // (Two iterations that write the same element agree on the loop iterator.)
+    expansion_level_query separated = {level, true};
+    for (auto w1 : writers)
+        for (auto w2 : writers)
+        {
+            isl_map *a1 = isl_map_intersect_domain(isl_map_copy(w1->get_access_relation()),
+                                                   isl_set_copy(w1->get_iteration_domain()));
+            isl_map *a2 = isl_map_intersect_domain(isl_map_copy(w2->get_access_relation()),
+                                                   isl_set_copy(w2->get_iteration_domain()));
+            expansion_same_level(isl_map_apply_range(a1, isl_map_reverse(a2)), &separated);
+        }
+    if (separated.all_same)
+    {
+        DEBUG(3, tiramisu::str_dump(buffer_name + " is already private to each iteration of the loop"));
+        DEBUG_INDENT(-4);
+        return true;
+    }
+
+    // The new dimension spans the loop's iterations over all the users.
+    isl_set *extent = NULL;
+    for (auto comp : users)
+    {
+        isl_set *dom = isl_set_copy(comp->get_iteration_domain());
+        int n = isl_set_dim(dom, isl_dim_set);
+        dom = isl_set_project_out(dom, isl_dim_set, level + 1, n - level - 1);
+        dom = isl_set_project_out(dom, isl_dim_set, 0, level);
+        dom = isl_set_reset_tuple_id(dom);
+        extent = extent ? isl_set_union(extent, dom) : dom;
+    }
+    isl_set *lexmin = isl_set_lexmin(isl_set_copy(extent));
+    isl_set *lexmax = isl_set_lexmax(extent);
+    isl_val *vmin = isl_set_plain_get_val_if_fixed(lexmin, isl_dim_set, 0);
+    isl_val *vmax = isl_set_plain_get_val_if_fixed(lexmax, isl_dim_set, 0);
+    isl_set_free(lexmin);
+    isl_set_free(lexmax);
+    bool bounded = vmin && vmax && isl_val_is_int(vmin) && isl_val_is_int(vmax);
+    long lb = bounded ? isl_val_get_num_si(vmin) : 0;
+    long ub = bounded ? isl_val_get_num_si(vmax) : 0;
+    isl_val_free(vmin);
+    isl_val_free(vmax);
+    if (!bounded)
+        return refuse("the loop has no constant bounds");
+
+    // A buffer whose accesses all go to one element is a scalar: it becomes a
+    // 1D array instead of getting an extra dimension.
+    isl_set *elements = NULL;
+    for (auto comp : aliases)
+    {
+        isl_set *range = isl_map_range(isl_map_intersect_domain(
+            isl_map_copy(comp->get_access_relation()), isl_set_copy(comp->get_iteration_domain())));
+        elements = elements ? isl_set_union(elements, range) : range;
+    }
+    bool scalar = isl_set_is_singleton(elements) == isl_bool_true;
+    isl_set_free(elements);
+
+    std::vector<tiramisu::expr> sizes = {tiramisu::expr((int32_t)(ub - lb + 1))};
+    if (!scalar)
+        for (auto &size : old_buffer->get_dim_sizes())
+            sizes.push_back(size);
+    std::string new_name = "_" + buffer_name + "_E" + std::to_string(level) + "_" +
+                           global::generate_new_buffer_name();
+    new tiramisu::buffer(new_name, sizes, old_buffer->get_elements_type(),
+                         tiramisu::a_temporary, this);
+
+    // Reads go through one unscheduled proxy computation per accessed name,
+    // whose extra last dimension is the reader's iterator of the loop.
+    std::unordered_map<std::string, std::string> proxy_of;
+    for (auto alias : aliases)
+    {
+        int arity = isl_set_dim(alias->get_iteration_domain(), isl_dim_set);
+        std::string proxy_name = "_" + alias->get_name() + new_name;
+        std::string domain = "{" + proxy_name + "[";
+        for (int d = 0; d <= arity; d++)
+            domain += (d ? ",d" : "d") + std::to_string(d);
+        domain += "]}";
+        auto proxy = new tiramisu::computation(domain, tiramisu::expr(), false,
+                                               old_buffer->get_elements_type(), this);
+        isl_map *access = isl_map_copy(alias->get_access_relation());
+        access = isl_map_add_dims(access, isl_dim_in, 1);
+        access = isl_map_set_tuple_name(access, isl_dim_in, proxy_name.c_str());
+        access = expansion_expand_access(access, arity, lb, scalar, new_name);
+        proxy->set_access(access);
+        isl_map_free(access);
+        proxy_of[alias->get_name()] = proxy_name;
+    }
+    for (auto w : writers)
+    {
+        isl_map *access = expansion_expand_access(isl_map_copy(w->get_access_relation()),
+                                                  level, lb, scalar, new_name);
+        w->set_access(access);
+        isl_map_free(access);
+    }
+    for (auto r : readers)
+    {
+        const char *iter = isl_set_get_dim_name(r->get_iteration_domain(), isl_dim_set, level);
+        if (iter == NULL)
+            throw std::invalid_argument("Expansion: unnamed iterator in " + r->get_name() + ".");
+        tiramisu::var index(iter);
+        r->set_expression(expansion_redirect(r->get_expr(), proxy_of, index));
+    }
+
+    DEBUG(3, tiramisu::str_dump("Expanded " + buffer_name + " into " + new_name));
+    this->prepare_schedules_for_legality_checks(true);
+    this->perform_full_dependency_analysis();
+    DEBUG_INDENT(-4);
+    return true;
 }
 
 }
