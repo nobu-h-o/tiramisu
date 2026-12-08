@@ -109,6 +109,112 @@ bool check_legality_of_parallelism()
     return fct->check_legality_of_parallelism();
 }
 
+// Explanation of the last failed legality check (see core.h).
+static std::string last_legality_violation;
+
+std::string get_last_legality_violation()
+{
+    return last_legality_violation;
+}
+
+void clear_last_legality_violation()
+{
+    last_legality_violation.clear();
+}
+
+void set_last_legality_violation(const std::string &violation)
+{
+    last_legality_violation = violation;
+}
+
+static std::string int_vector_to_json(const std::vector<long> &values)
+{
+    std::string json = "[";
+    for (size_t i = 0; i < values.size(); i++)
+        json += (i ? "," : "") + std::to_string(values[i]);
+    return json + "]";
+}
+
+// Integer coordinates [first, first + count) of a point's set dimensions.
+static std::vector<long> point_coordinates(isl_point *point, int first, int count)
+{
+    std::vector<long> values;
+    for (int i = first; i < first + count; i++)
+    {
+        isl_val *val = isl_point_get_coordinate_val(point, isl_dim_set, i);
+        values.push_back(isl_val_get_num_si(val));
+        isl_val_free(val);
+    }
+    return values;
+}
+
+// The schedule time of iteration `iteration` under `schedule` (not consumed),
+// or an empty vector if it cannot be determined.
+static std::vector<long> schedule_time_of(isl_map *schedule, const std::vector<long> &iteration)
+{
+    isl_map *fixed = isl_map_copy(schedule);
+    for (size_t i = 0; i < iteration.size(); i++)
+        fixed = isl_map_fix_si(fixed, isl_dim_in, i, iteration[i]);
+    int n_time = isl_map_dim(fixed, isl_dim_out);
+    isl_point *point = isl_set_sample_point(isl_map_range(fixed));
+    std::vector<long> time;
+    if (point != NULL && isl_point_is_void(point) == isl_bool_false)
+        time = point_coordinates(point, 0, n_time);
+    isl_point_free(point);
+    return time;
+}
+
+std::string describe_dependence_witness(isl_map *violating, isl_map *source_schedule,
+                                        isl_map *sink_schedule, const std::string &dep_type)
+{
+    if (violating == NULL)
+        return "null";
+    if (isl_map_is_empty(violating) != isl_bool_false)
+    {
+        isl_map_free(violating);
+        return "null";
+    }
+
+    const char *source_name = isl_map_get_tuple_name(violating, isl_dim_in);
+    const char *sink_name = isl_map_get_tuple_name(violating, isl_dim_out);
+    std::string source = source_name ? source_name : "";
+    std::string sink = sink_name ? sink_name : "";
+    int n_source = isl_map_dim(violating, isl_dim_in);
+    int n_sink = isl_map_dim(violating, isl_dim_out);
+
+    // The lexicographically smallest violating (source, sink) pair gives small,
+    // readable example iterations.
+    isl_set *pairs = isl_set_lexmin(isl_map_wrap(violating));
+    isl_point *point = isl_set_sample_point(pairs);
+    if (point == NULL || isl_point_is_void(point) != isl_bool_false)
+    {
+        isl_point_free(point);
+        return "null";
+    }
+    std::vector<long> source_iter = point_coordinates(point, 0, n_source);
+    std::vector<long> sink_iter = point_coordinates(point, n_source, n_sink);
+    isl_point_free(point);
+
+    std::vector<long> source_time = schedule_time_of(source_schedule, source_iter);
+    std::vector<long> sink_time = schedule_time_of(sink_schedule, sink_iter);
+    int first_diff_dim = -1;
+    for (size_t d = 0; d < source_time.size() && d < sink_time.size(); d++)
+    {
+        if (source_time[d] != sink_time[d])
+        {
+            first_diff_dim = d;
+            break;
+        }
+    }
+
+    return "{\"type\":\"" + dep_type + "\",\"source\":\"" + source + "\",\"sink\":\"" + sink +
+           "\",\"source_iter\":" + int_vector_to_json(source_iter) +
+           ",\"sink_iter\":" + int_vector_to_json(sink_iter) +
+           ",\"source_time\":" + int_vector_to_json(source_time) +
+           ",\"sink_time\":" + int_vector_to_json(sink_time) +
+           ",\"first_diff_dim\":" + std::to_string(first_diff_dim) + "}";
+}
+
 
 void perform_full_dependency_analysis()
 {
@@ -5411,8 +5517,10 @@ bool tiramisu::computation::involved_subset_of_dependencies_is_legal(tiramisu::c
     isl_stat (*fun_ptr)(isl_basic_map * p,void * m) = (f);
 
     isl_map_foreach_basic_map(my_map1,fun_ptr,(void * ) &all_basic_maps);
+    size_t n_raw_deps = all_basic_maps.size();
 
     isl_map_foreach_basic_map(my_map2,fun_ptr,(void * ) &all_basic_maps);
+    size_t n_raw_war_deps = all_basic_maps.size();
 
     isl_map_foreach_basic_map(my_map3,fun_ptr,(void * ) &all_basic_maps);
 
@@ -5490,8 +5598,9 @@ bool tiramisu::computation::involved_subset_of_dependencies_is_legal(tiramisu::c
 
     DEBUG(10, tiramisu::str_dump(" check the respect of previous deps nature start : "));
     
-    for (auto& dependency:all_basic_maps)
+    for (size_t dep_index = 0; dep_index < all_basic_maps.size(); dep_index++)
     {
+        isl_basic_map * dependency = all_basic_maps[dep_index];
 
         DEBUG(10, tiramisu::str_dump(" the dependency is : "+std::string(isl_basic_map_to_str(dependency))));
 
@@ -5513,6 +5622,21 @@ bool tiramisu::computation::involved_subset_of_dependencies_is_legal(tiramisu::c
         {
             overall_corectness = false;
             DEBUG(10, tiramisu::str_dump(" dependency is wrong by current schedule "));
+
+            // Record which dependence is violated, with one concrete example:
+            // the (source, sink) pairs of this dependence whose source no
+            // longer runs strictly before its sink.
+            std::string dep_type = dep_index < n_raw_deps ? "RAW"
+                                 : (dep_index < n_raw_war_deps ? "WAR" : "WAW");
+            isl_map * violating = isl_map_intersect(
+                isl_map_from_basic_map(isl_basic_map_copy(dependency)),
+                isl_map_lex_ge_map(isl_map_copy(this_schedule_unify),
+                                   isl_map_copy(second_schedule_unify)));
+            tiramisu::set_last_legality_violation(
+                "{\"kind\":\"dependency\",\"dependence\":" +
+                tiramisu::describe_dependence_witness(violating, this_schedule_unify,
+                                                      second_schedule_unify, dep_type) +
+                "}");
             break;
         }
         else
