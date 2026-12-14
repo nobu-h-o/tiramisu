@@ -1649,6 +1649,55 @@ Halide::Internal::Stmt tiramisu::generator::make_halide_block(const Halide::Inte
     }
 }
 
+// Returns the loop level, in the schedule, of the loop that the ISL for node
+// \p node generates. Loop tags (parallelize, vectorize, unroll, distribute, GPU)
+// are stored by schedule loop level, so they must be matched against this level.
+// Counting the for nodes above \p node is not enough: ISL emits no for node for a
+// loop that runs only once (e.g. a tile as large as the whole loop, or a split by
+// a factor that divides the loop into one piece), and every deeper loop would then
+// be matched with the tags of the loop below it. That put a parallel tag on a loop
+// that carries dependences, and cut a full loop down to the unrolling factor.
+// The iterator name tells the real level: by default ISL names the iterator of
+// schedule dimension p "c<p>", and loop level L is dimension 2L+1; when the
+// function sets iterator names (\p names, fct.get_iterator_names()), they are
+// placed at the same dimensions. If the name is not recognized, \p depth_level
+// (the level after the enclosing loop) is returned, as before.
+static int for_node_loop_level(const std::vector<std::string> &names, isl_ast_node *node, int depth_level)
+{
+    isl_ast_expr *iter = isl_ast_node_for_get_iterator(node);
+    isl_id *id = isl_ast_expr_get_id(iter);
+    std::string name = isl_id_get_name(id);
+    isl_id_free(id);
+    isl_ast_expr_free(iter);
+
+    int loop_level = -1;
+    if (!names.empty())
+    {
+        for (size_t i = 0; i < names.size(); i++)
+            if (names[i] == name)
+            {
+                loop_level = (int) i;
+                break;
+            }
+    }
+    else if (name.size() > 1 && name[0] == 'c' &&
+             name.find_first_not_of("0123456789", 1) == std::string::npos)
+    {
+        int dimension = std::stoi(name.substr(1));
+        if (dimension % 2 == 1)
+            loop_level = (dimension - 1) / 2;
+    }
+
+    // A loop is never shallower than the number of loops around it.
+    if (loop_level < depth_level)
+    {
+        DEBUG(3, tiramisu::str_dump("Loop level of iterator " + name +
+                                    " not recognized; using its depth " + std::to_string(depth_level)));
+        return depth_level;
+    }
+    return loop_level;
+}
+
 void tiramisu::generator::extract_tags_from_isl_node(const tiramisu::function &fct, isl_ast_node *node, int level,
                                                      std::vector<std::pair<std::string, std::string>> &tagged_stmts)
 {
@@ -1669,7 +1718,7 @@ void tiramisu::generator::extract_tags_from_isl_node(const tiramisu::function &f
     else if (isl_ast_node_get_type(node) == isl_ast_node_for)
     {
         isl_ast_node *body = isl_ast_node_for_get_body(node);
-        extract_tags_from_isl_node(fct, body, level + 1, tagged_stmts);
+        extract_tags_from_isl_node(fct, body, for_node_loop_level(fct.get_iterator_names(), node, level) + 1, tagged_stmts);
         isl_ast_node_free(body);
     }
     else if (isl_ast_node_get_type(node) == isl_ast_node_user)
@@ -2094,6 +2143,10 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
             // computations inside:
             extract_tags_from_isl_node(fct, node, level, tagged_stmts);
         } else {
+            // The schedule loop level of this loop, which its tags refer to
+            // (see for_node_loop_level); it may exceed `level` when ISL dropped
+            // single-iteration loops above it.
+            const int loop_level = for_node_loop_level(fct.get_iterator_names(), node, level);
 
             isl_ast_expr *init = isl_ast_node_for_get_init(node);
             isl_ast_expr *cond = isl_ast_node_for_get_cond(node);
@@ -2156,7 +2209,7 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
             DEBUG(3, tiramisu::str_dump("Upper bound expression: ");
                     std::cout << cond_upper_bound_halide_format);
             Halide::Internal::Stmt halide_body =
-                    tiramisu::generator::halide_stmt_from_isl_node(fct, body, level + 1, tagged_stmts, false);
+                    tiramisu::generator::halide_stmt_from_isl_node(fct, body, loop_level + 1, tagged_stmts, false);
             Halide::Internal::ForType fortype = Halide::Internal::ForType::Serial;
             Halide::DeviceAPI dev_api = Halide::DeviceAPI::Host;
 
@@ -2167,7 +2220,7 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
             while (tt < tagged_stmts.size()) {
                 if (tagged_stmts[tt].first != "") {
                     if (tagged_stmts[tt].second == "parallelize" &&
-                        fct.should_parallelize(tagged_stmts[tt].first, level) &&
+                        fct.should_parallelize(tagged_stmts[tt].first, loop_level) &&
                         isl_node_contains_stmt(node, tagged_stmts[tt].first)) {
                         fortype = Halide::Internal::ForType::Parallel;
                         // Since this statement is treated, remove it from the list of
@@ -2176,13 +2229,13 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         // As soon as we find one tagged statement that actually useful we exit
                         break;
                     } else if (tagged_stmts[tt].second == "vectorize" &&
-                               fct.should_vectorize(tagged_stmts[tt].first, level) &&
+                               fct.should_vectorize(tagged_stmts[tt].first, loop_level) &&
                                isl_node_contains_stmt(node, tagged_stmts[tt].first)) {
                         DEBUG(3, tiramisu::str_dump("Trying to vectorize at level "
-                                                    + std::to_string(level) + ", tagged stmt is " +
+                                                    + std::to_string(loop_level) + ", tagged stmt is " +
                                                     tagged_stmts[tt].first));
 
-                        int vector_length = fct.get_vector_length(tagged_stmts[tt].first, level);
+                        int vector_length = fct.get_vector_length(tagged_stmts[tt].first, loop_level);
 
                         for (auto vd: fct.vector_dimensions) {
                             DEBUG(3, "stmt = " + std::get<0>(vd) + ", level = " +
@@ -2237,10 +2290,10 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         }
                         break;
                     } else if (tagged_stmts[tt].second == "map_to_gpu_thread" &&
-                               fct.should_map_to_gpu_thread(tagged_stmts[tt].first, level)) {
+                               fct.should_map_to_gpu_thread(tagged_stmts[tt].first, loop_level)) {
                         fortype = Halide::Internal::ForType::GPUThread;
                         dev_api = Halide::DeviceAPI::OpenCL;
-                        std::string gpu_iter = fct.get_gpu_thread_iterator(tagged_stmts[tt].first, level);
+                        std::string gpu_iter = fct.get_gpu_thread_iterator(tagged_stmts[tt].first, loop_level);
                         Halide::Expr new_iterator_var =
                                 Halide::Internal::Variable::make(Halide::Int(32), gpu_iter);
                         halide_body = Halide::Internal::LetStmt::make(
@@ -2255,11 +2308,11 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         tagged_stmts[tt].first = "";
                         break;
                     } else if (tagged_stmts[tt].second == "map_to_gpu_block" &&
-                               fct.should_map_to_gpu_block(tagged_stmts[tt].first, level)) {
+                               fct.should_map_to_gpu_block(tagged_stmts[tt].first, loop_level)) {
                         assert(false);
                         fortype = Halide::Internal::ForType::GPUBlock;
                         dev_api = Halide::DeviceAPI::OpenCL;
-                        std::string gpu_iter = fct.get_gpu_block_iterator(tagged_stmts[tt].first, level);
+                        std::string gpu_iter = fct.get_gpu_block_iterator(tagged_stmts[tt].first, loop_level);
                         Halide::Expr new_iterator_var =
                                 Halide::Internal::Variable::make(Halide::Int(32), gpu_iter);
                         halide_body = Halide::Internal::LetStmt::make(
@@ -2274,12 +2327,12 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         tagged_stmts[tt].first = "";
                         break;
                     } else if (tagged_stmts[tt].second == "unroll" &&
-                               fct.should_unroll(tagged_stmts[tt].first, level) &&
+                               fct.should_unroll(tagged_stmts[tt].first, loop_level) &&
                                isl_node_contains_stmt(node, tagged_stmts[tt].first)) {
                         DEBUG(3, tiramisu::str_dump("Trying to unroll at level ");
-                                tiramisu::str_dump(std::to_string(level)));
+                                tiramisu::str_dump(std::to_string(loop_level)));
 
-			int unrolling_factor = fct.get_unrolling_factor(tagged_stmts[tt].first, level);
+			int unrolling_factor = fct.get_unrolling_factor(tagged_stmts[tt].first, loop_level);
 
 			// Check if the user provided an unrolling factor. If
 			// unrolling_factor is 0 then the user did not provide
@@ -2320,7 +2373,7 @@ tiramisu::generator::halide_stmt_from_isl_node(const tiramisu::function &fct, is
                         tagged_stmts[tt].first = "";
                         break;
                     } else if (tagged_stmts[tt].second == "distribute" &&
-                               fct.should_distribute(tagged_stmts[tt].first, level)) {
+                               fct.should_distribute(tagged_stmts[tt].first, loop_level)) {
                         // Change this loop into an if statement instead
                         convert_to_conditional = true;
                         tagged_stmts[tt].first = "";
