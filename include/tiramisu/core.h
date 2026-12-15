@@ -154,6 +154,42 @@ bool check_legality_of_function();
  */
 bool check_legality_of_parallelism();
 
+/**
+ * Explanation of the last failed legality check, as a JSON object string, or
+ * "" when none was recorded. Set by the dependency check
+ * (computation::involved_subset_of_dependencies_is_legal, used by
+ * check_legality_of_function) and by function::loop_parallelization_is_legal
+ * whenever they return false; a later failure overwrites it. Callers that want
+ * the reason for one specific check should clear it before that check.
+ *
+ * Dependency violations look like
+ *   {"kind":"dependency","dependence":{...}}
+ * and parallelization violations like
+ *   {"kind":"parallel","level":L,"comps":[...],"dependence":{...}}
+ * where "dependence" describes one concrete violated dependence (the
+ * lexicographically smallest one):
+ *   {"type":"RAW"|"WAR"|"WAW","source":name,"sink":name,
+ *    "source_iter":[...],"sink_iter":[...],   // original iteration vectors
+ *    "source_time":[...],"sink_time":[...],   // their transformed schedule times
+ *    "first_diff_dim":d}                      // first schedule dimension where
+ *                                             // the two times differ (-1: none)
+ * The source must execute before the sink. "dependence" is null when no
+ * witness could be extracted.
+ */
+std::string get_last_legality_violation();
+void clear_last_legality_violation();
+void set_last_legality_violation(const std::string &violation);
+
+/**
+ * Describe one concrete dependence of \p violating (a map from source
+ * iterations to sink iterations, consumed) as a JSON object, using the
+ * schedules \p source_schedule and \p sink_schedule (not consumed) to report
+ * execution times. \p dep_type is "RAW", "WAR" or "WAW". Returns "null" if
+ * the map is empty.
+ */
+std::string describe_dependence_witness(isl_map *violating, isl_map *source_schedule,
+                                        isl_map *sink_schedule, const std::string &dep_type);
+
 
 /**
  * Performe a full dependency analysis RAW/WAR/WAW. The result is stored in the function's attributes

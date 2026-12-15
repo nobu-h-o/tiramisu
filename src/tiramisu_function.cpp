@@ -3438,7 +3438,90 @@ bool tiramisu::function::loop_parallelization_is_legal(int dim_parallel , std::v
         }
         isl_map_free(equation_map_final);
     }
-    
+
+    if (!overall_legality)
+    {
+        // Record which dependence the parallel loop carries, with one concrete
+        // example: a (source, sink) pair of iterations that share every outer
+        // schedule dimension but fall in different iterations of the parallel
+        // loop.
+        isl_union_map * typed_deps[3] = {
+            isl_union_map_range_factor_domain(isl_union_map_copy(this->dep_read_after_write)),
+            isl_union_map_range_factor_domain(isl_union_map_copy(this->dep_write_after_read)),
+            isl_union_map_range_factor_domain(isl_union_map_copy(this->dep_write_after_write))};
+        const char * type_names[3] = {"RAW", "WAR", "WAW"};
+
+        auto tuple_str = [](computation * comp) {
+            std::string str = comp->get_name() + "[";
+            int n = isl_map_dim(comp->get_schedule(), isl_dim_in);
+            for (int i = 0; i < n; i++)
+                str += (i ? ",i" : "i") + std::to_string(i);
+            return str + "]";
+        };
+
+        std::string dependence = "null";
+        for (int t = 0; t < 3 && dependence == "null"; t++)
+        {
+            for (auto * source : fused_computations)
+            {
+                for (auto * sink : fused_computations)
+                {
+                    if (dependence != "null")
+                        break;
+                    std::string space_str = "{" + tuple_str(source) + "->" + tuple_str(sink) + "}";
+                    isl_map * space_map = isl_map_read_from_str(this->get_isl_ctx(), space_str.c_str());
+                    isl_map * dep = isl_union_map_extract_map(typed_deps[t], isl_map_get_space(space_map));
+                    isl_map_free(space_map);
+                    if (isl_map_is_empty(dep) != isl_bool_false)
+                    {
+                        isl_map_free(dep);
+                        continue;
+                    }
+
+                    isl_map * source_time = isl_map_set_tuple_name(
+                        isl_map_copy(source->get_schedule()), isl_dim_out, empty_time.c_str());
+                    isl_map * sink_time = isl_map_set_tuple_name(
+                        isl_map_copy(sink->get_schedule()), isl_dim_out, empty_time.c_str());
+
+                    // Time pairs equal on dimensions [0, par_dim) and different on par_dim.
+                    isl_map * carried = isl_map_universe(isl_space_map_from_set(
+                        isl_space_range(isl_map_get_space(source_time))));
+                    for (int i = 0; i < par_dim; i++)
+                        carried = isl_map_equate(carried, isl_dim_in, i, isl_dim_out, i);
+                    // (Sequenced: argument evaluation order is unspecified.)
+                    isl_map * carried_forward = isl_map_order_lt(
+                        isl_map_copy(carried), isl_dim_in, par_dim, isl_dim_out, par_dim);
+                    isl_map * carried_backward = isl_map_order_gt(
+                        carried, isl_dim_in, par_dim, isl_dim_out, par_dim);
+                    carried = isl_map_union(carried_forward, carried_backward);
+
+                    // Pull the time pairs back to iteration pairs of this dependence.
+                    carried = isl_map_apply_domain(carried, isl_map_reverse(isl_map_copy(source_time)));
+                    carried = isl_map_apply_range(carried, isl_map_reverse(isl_map_copy(sink_time)));
+                    carried = isl_map_intersect(dep, carried);
+
+                    if (isl_map_is_empty(carried) == isl_bool_false)
+                        dependence = tiramisu::describe_dependence_witness(
+                            carried, source_time, sink_time, type_names[t]);
+                    else
+                        isl_map_free(carried);
+                    isl_map_free(source_time);
+                    isl_map_free(sink_time);
+                }
+            }
+        }
+        for (auto * deps : typed_deps)
+            isl_union_map_free(deps);
+
+        std::string comps_json = "[";
+        for (size_t i = 0; i < fused_computations.size(); i++)
+            comps_json += (i ? ",\"" : "\"") + fused_computations[i]->get_name() + "\"";
+        comps_json += "]";
+        tiramisu::set_last_legality_violation(
+            "{\"kind\":\"parallel\",\"level\":" + std::to_string(dim_parallel) +
+            ",\"comps\":" + comps_json + ",\"dependence\":" + dependence + "}");
+    }
+
     isl_map_free(equation_map);
     isl_union_map_free(schedules);
 
